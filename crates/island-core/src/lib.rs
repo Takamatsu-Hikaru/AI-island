@@ -1,0 +1,13 @@
+pub mod adapters;
+pub mod doctor;
+pub mod http_client;
+pub mod installer;
+pub mod model;
+pub mod paths;
+pub mod pid_watch;
+pub mod replay;
+pub mod server;
+pub mod single_instance;
+pub mod store;
+pub mod watcher;
+pub mod win_jump;

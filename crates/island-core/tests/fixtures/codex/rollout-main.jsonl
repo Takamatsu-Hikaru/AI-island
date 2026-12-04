@@ -1,0 +1,13 @@
+{"timestamp":"2026-12-04T02:00:00Z","ordinal":0,"type":"session_meta","payload":{"session_id":"01a20000-0000-7000-8000-000000000001","id":"01a20000-0000-7000-8000-000000000001","cwd":"C:\\workspace\\demo-app","source":"exec","thread_source":"exec"}}
+{"timestamp":"2026-12-04T02:00:01Z","type":"event_msg","payload":{"type":"task_started"}}
+{"timestamp":"2026-12-04T02:00:02Z","type":"response_item","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"Placeholder reasoning step"}]}}
+{"timestamp":"2026-12-04T02:00:03Z","type":"response_item","payload":{"type":"function_call","name":"followup_task","arguments":"{\"task\":\"placeholder\"}"}}
+{"timestamp":"2026-12-04T02:00:04Z","type":"response_item","payload":{"type":"custom_tool_call","name":"exec","input":"cargo test"}}
+{"timestamp":"2026-12-04T02:00:05Z","type":"event_msg","payload":{"type":"token_count","info":{}}}
+{"timestamp":"2026-12-04T02:00:06Z","type":"response_item","payload":{"type":"function_call","name":"request_user_input_async","arguments":"{\"question\":\"Confirm placeholder deploy?\"}"}}
+{"timestamp":"2026-12-04T02:00:12Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"approved"}}
+{"timestamp":"2026-12-04T02:00:13Z","type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","input":"*** Begin Patch"}}
+{"timestamp":"2026-12-04T02:00:15Z","type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Finished **placeholder** refactor cleanly."}}
+{"timestamp":"2026-12-04T02:01:00Z","type":"event_msg","payload":{"type":"task_started"}}
+{"timestamp":"2026-12-04T02:01:02Z","type":"response_item","payload":{"type":"custom_tool_call","name":"exec","input":"pytest"}}
+{"timestamp":"2026-12-04T02:01:04Z","type":"event_msg","payload":{"type":"turn_aborted","reason":"user_interrupted"}}

@@ -1,0 +1,22 @@
+# Rust / Cargo
+/target/
+**/target/
+
+# Node / Frontend
+node_modules/
+dist/
+.vite/
+
+# Tauri build artifacts
+apps/desktop/src-tauri/gen/
+apps/desktop/src-tauri/target/
+
+# Local runtime & secrets
+.env
+.env.*
+*.local
+.agent-island-test/
+*.log
+
+# Reference zip artifacts kept out if large, keep docs
+reference/

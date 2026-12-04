@@ -1,0 +1,48 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/island-core",
+    "crates/island-cli",
+    "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.2.1"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/Takamatsu-Hikaru/AI-island"
+authors = ["Agent Island Contributors"]
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }
+thiserror = "2"
+anyhow = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "fs", "process", "signal"] }
+axum = { version = "0.8", features = ["json"] }
+tower-http = { version = "0.6", features = ["cors"] }
+notify = "8"
+toml_edit = "0.22"
+dirs = "6"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive"] }
+tempfile = "3"
+ruzstd = "0.8"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Threading",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_Controls",
+] }
+
+[profile.release]
+strip = true
