@@ -31,11 +31,18 @@ pub struct DoctorProbeRecord {
     pub received_at: chrono::DateTime<Utc>,
 }
 
+#[derive(Clone, Copy)]
+pub enum WindowAction {
+    SecondInstance,
+    Hide,
+    Show,
+}
+
 #[derive(Clone)]
 pub struct DaemonHandle {
     pub store: Arc<Mutex<IslandStore>>,
     pub tx: broadcast::Sender<IslandSnapshot>,
-    pub show_tx: broadcast::Sender<()>,
+    pub show_tx: broadcast::Sender<WindowAction>,
     pub pid_watcher: Arc<ProcessExitWatcher>,
     pub last_probe: Arc<Mutex<Option<DoctorProbeRecord>>>,
     pub auth_token: String,
@@ -92,7 +99,7 @@ pub async fn start_daemon(
     let store_inner = IslandStore::load(home.clone(), actual_port)?;
     let store = Arc::new(Mutex::new(store_inner));
     let (tx, _rx) = broadcast::channel::<IslandSnapshot>(64);
-    let (show_tx, _show_rx) = broadcast::channel::<()>(16);
+    let (show_tx, _show_rx) = broadcast::channel::<WindowAction>(16);
     let last_probe = Arc::new(Mutex::new(None));
 
     // Event-driven Windows OS process-exit watcher (RegisterWaitForSingleObject; zero 60s polling timers!)
@@ -120,6 +127,24 @@ pub async fn start_daemon(
         user_home: watch_user_home.clone(),
     };
 
+    // One cancellable wake-up for the nearest completion, even on a quiet desktop.
+    let mut deadlines = store.lock().unwrap().expiry_changes();
+    let expiry_handle = handle.clone();
+    tokio::spawn(async move {
+        loop {
+            let next = *deadlines.borrow_and_update();
+            if let Some(at) = next {
+                let delay = (at - Utc::now()).to_std().unwrap_or_default();
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => expiry_handle.broadcast_now(),
+                    changed = deadlines.changed() => if changed.is_err() { break; },
+                }
+            } else if deadlines.changed().await.is_err() {
+                break;
+            }
+        }
+    });
+
     // React instantaneously to OS process exit notifications (event-driven, zero polling!)
     let exit_handle = handle.clone();
     tokio::spawn(async move {
@@ -138,6 +163,7 @@ pub async fn start_daemon(
         .route("/health", get(health_handler))
         .route("/state", get(state_handler))
         .route("/v1/show", post(show_instance_handler))
+        .route("/v1/window/{action}", post(window_handler))
         .route("/v1/event", post(ingest_event_handler))
         .route("/v1/doctor/probe", post(doctor_probe_handler))
         .route("/v1/doctor/probe-status", get(doctor_probe_status_handler))
@@ -275,8 +301,21 @@ async fn security_middleware(
 }
 
 async fn show_instance_handler(State(h): State<DaemonHandle>) -> Json<Value> {
-    let _ = h.show_tx.send(());
+    let _ = h.show_tx.send(WindowAction::SecondInstance);
     Json(json!({ "ok": true }))
+}
+
+async fn window_handler(State(h): State<DaemonHandle>, AxumPath(action): AxumPath<String>) -> StatusCode {
+    let request = match action.as_str() {
+        "hide" => WindowAction::Hide,
+        "show" => WindowAction::Show,
+        _ => return StatusCode::BAD_REQUEST,
+    };
+    if h.show_tx.send(request).is_ok() {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    }
 }
 
 async fn health_handler(State(h): State<DaemonHandle>) -> Json<Value> {
@@ -324,6 +363,21 @@ async fn ingest_event_handler(
                 "project_id": matched
             })),
         );
+    }
+
+    if ev.harness == "codex" && ev.source.as_deref() == Some("hook")
+        && !ev.is_executor
+        && !h.store.lock().unwrap().knows_codex(&ev.session_id)
+    {
+        if let Some(home) = h.user_home.clone() {
+            let sid = ev.session_id.clone();
+            if let Ok(Some(meta)) = tokio::task::spawn_blocking(move || {
+                crate::adapters::codex::notify_meta(&home, &sid)
+            }).await {
+                let retracted = h.store.lock().unwrap().note_codex_meta(meta);
+                if retracted { h.broadcast_now(); }
+            }
+        }
     }
 
     let pid_to_watch = if ev.remote_host.is_none() {
@@ -476,9 +530,13 @@ async fn bind_session_handler(
             }
         }
     }
-    h.broadcast_now();
+    let snap = h.snapshot();
+    let visible = snap.projects.iter().flat_map(|p| &p.agents).any(|a| a.key == target_key);
+    let _ = h.tx.send(snap);
     Ok(Json(json!({
         "ok": true,
+        "visible": visible,
+        "offline": false,
         "binding": res.binding,
         "project": res.project,
         "project_created": res.project_created,

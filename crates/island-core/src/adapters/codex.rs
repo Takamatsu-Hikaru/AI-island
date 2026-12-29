@@ -263,6 +263,8 @@ pub fn parse_rollout_meta(line: &str) -> Option<CodexSessionMeta> {
         .to_string();
     let parent_thread_id = payload
         .get("parent_thread_id")
+        .or_else(|| payload.pointer("/source/subagent/thread_spawn/parent_thread_id"))
+        .or_else(|| payload.pointer("/thread_source/subagent/thread_spawn/parent_thread_id"))
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(ToString::to_string);
@@ -331,7 +333,35 @@ fn is_guardian_source(val: Option<&Value>) -> bool {
     false
 }
 
-/// Find the most recently modified top-level Codex rollout file (skipping subthreads with `parent_thread_id`)
+/// Notify can beat the watcher. UUIDv7 contains the creation time, so look only
+/// in its local/UTC day and verify the exact header ID. No recursive hook scan.
+pub(crate) fn notify_meta(home: &Path, sid: &str) -> Option<CodexSessionMeta> {
+    let uuid = uuid::Uuid::parse_str(sid).ok()?;
+    if uuid.get_version_num() != 7 { return None; }
+    let millis = uuid.as_bytes()[..6].iter().fold(0i64, |n, &b| (n << 8) | i64::from(b));
+    let at = chrono::DateTime::from_timestamp_millis(millis)?;
+    let root = home.join(".codex").join("sessions");
+    let suffix = format!("-{sid}.jsonl");
+    let local = at.with_timezone(&chrono::Local).date_naive();
+    let mut dates = vec![local];
+    if local != at.date_naive() { dates.push(at.date_naive()); }
+    for day in dates {
+        let dir = root.join(day.format("%Y/%m/%d").to_string());
+        let Ok(files) = std::fs::read_dir(dir) else { continue };
+        for f in files.flatten() {
+            let name = f.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("rollout-") && name.ends_with(&suffix) {
+                if let Some(meta) = crate::store::read_first_codex_meta(&f.path()) {
+                    if meta.session_id == sid { return Some(meta); }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolve only a unique top-level Codex conversation for the target directory
 /// whose `cwd` matches `target_cwd`, returning its `session_meta.payload.id`.
 pub fn find_latest_rollout_session_for_cwd(
     codex_sessions_dir: &std::path::Path,
@@ -348,9 +378,11 @@ pub fn find_latest_rollout_session_for_cwd(
 
     let mut files: Vec<(SystemTime, std::path::PathBuf)> = Vec::new();
     collect_rollout_files(codex_sessions_dir, &mut files);
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    // Never choose a sibling window merely because it wrote more recently.
+    files.retain(|(mtime, _)| mtime.elapsed().unwrap_or_default().as_secs() < 86400);
 
-    for (_, path) in files.into_iter().take(120) {
+    let mut candidate = None;
+    for (_, path) in files {
         let Ok(f) = File::open(&path) else {
             continue;
         };
@@ -361,16 +393,17 @@ pub fn find_latest_rollout_session_for_cwd(
                     break;
                 }
                 let meta_norm = crate::paths::normalize_path_key(&meta.cwd);
-                if meta_norm == target_norm
-                    || crate::paths::is_same_or_subpath(&meta.cwd, target_cwd)
-                {
-                    return Some(meta.session_id);
+                if meta_norm == target_norm {
+                    if candidate.as_ref().is_some_and(|id| id != &meta.session_id) {
+                        return None;
+                    }
+                    candidate = Some(meta.session_id);
                 }
                 break;
             }
         }
     }
-    None
+    candidate
 }
 
 fn collect_rollout_files(

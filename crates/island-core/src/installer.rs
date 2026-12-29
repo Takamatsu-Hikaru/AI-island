@@ -277,6 +277,29 @@ pub fn uninstall_claude_hooks(config_root: &Path) -> Result<bool> {
     Ok(removed_any)
 }
 
+fn desktop_notify(args: &[String]) -> bool {
+    args.first()
+        .and_then(|exe| exe.rsplit(['/', '\\']).next())
+        .is_some_and(|exe| exe.eq_ignore_ascii_case("codex-computer-use.exe") || exe.eq_ignore_ascii_case("cua.exe"))
+        && args.get(1).is_some_and(|a| a == "turn-ended")
+}
+
+fn nested_island(args: &[String]) -> Option<(usize, Vec<String>)> {
+    if !desktop_notify(args) { return None; }
+    let index = args.iter().position(|arg| arg == "--previous-notify")? + 1;
+    let inner = serde_json::from_str::<Vec<String>>(args.get(index)?).ok()?;
+    let valid = inner.get(1).is_some_and(|a| a == "hook")
+        && inner.get(2).is_some_and(|a| a == "codex")
+        && inner.iter().any(|a| a == HOOK_MARKER);
+    valid.then_some((index, inner))
+}
+
+fn set_notify(doc: &mut DocumentMut, args: Vec<String>) {
+    let mut arr = Array::new();
+    for arg in args { arr.push(arg); }
+    doc["notify"] = Item::Value(TomlValue::Array(arr));
+}
+
 /// Idempotently install Agent Island into Codex `config.toml`'s `notify` array.
 /// If Codex is NOT installed (`~/.codex/config.toml` does not exist), skips cleanly and returns `Ok(None)`
 /// without creating `~/.codex/config.toml`!
@@ -306,6 +329,17 @@ pub fn install_codex_notify(
     let chain_path = island_home.join("codex-notify-chain.json");
 
     let existing_notify = extract_toml_string_array(doc.get("notify"));
+    if let Some(mut wrapper) = existing_notify.clone() {
+        if let Some((index, mut inner)) = nested_island(&wrapper) {
+            if Path::new(&inner[0]) != island_exe {
+                inner[0] = island_exe.to_string_lossy().into_owned();
+                wrapper[index] = serde_json::to_string(&inner)?;
+                set_notify(&mut doc, wrapper);
+                write_atomic(&config_path, &doc.to_string())?;
+            }
+            return Ok(Some(config_path));
+        }
+    }
     let already_ours = existing_notify
         .as_ref()
         .map(|arr| arr.iter().any(|s| s == HOOK_MARKER))
@@ -340,6 +374,24 @@ pub fn uninstall_codex_notify(config_root: &Path, island_home: &Path) -> Result<
     let mut doc = raw.trim_start_matches('\u{FEFF}').parse::<DocumentMut>()?;
 
     let existing = extract_toml_string_array(doc.get("notify"));
+    if let Some(mut wrapper) = existing.clone() {
+        if let Some((index, _)) = nested_island(&wrapper) {
+            let chain_path = island_home.join("codex-notify-chain.json");
+            let previous = fs::read_to_string(&chain_path).ok()
+                .and_then(|raw| serde_json::from_str::<CodexNotifyChain>(&raw).ok())
+                .and_then(|c| c.original_notify)
+                .filter(|args| !args.is_empty() && !desktop_notify(args));
+            if let Some(args) = previous {
+                wrapper[index] = serde_json::to_string(&args)?;
+            } else {
+                wrapper.drain(index-1..=index);
+            }
+            set_notify(&mut doc, wrapper);
+            write_atomic(&config_path, &doc.to_string())?;
+            let _ = fs::remove_file(chain_path);
+            return Ok(true);
+        }
+    }
     let is_ours = existing
         .as_ref()
         .map(|arr| arr.iter().any(|s| s == HOOK_MARKER))
@@ -375,7 +427,20 @@ pub fn load_codex_notify_chain(island_home: &Path) -> Option<Vec<String>> {
     let chain_path = island_home.join("codex-notify-chain.json");
     let raw = fs::read_to_string(&chain_path).ok()?;
     let chain: CodexNotifyChain = serde_json::from_str(&raw).ok()?;
-    chain.original_notify.filter(|v| !v.is_empty())
+    let args = chain.original_notify.filter(|v| !v.is_empty())?;
+    // After a Desktop upgrade the old desktop handler may already be our caller.
+    if desktop_notify(&args) {
+        // Pair the chain with its own installation, including isolated homes.
+        let cfg = island_home.parent()?.join(".codex/config.toml");
+        if let Ok(raw) = fs::read_to_string(cfg) {
+            if let Ok(doc) = raw.trim_start_matches('\u{FEFF}').parse::<DocumentMut>() {
+                if extract_toml_string_array(doc.get("notify")).and_then(|v| nested_island(&v)).is_some() {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(args)
 }
 
 fn xml_escape(s: &str) -> String {
@@ -600,33 +665,8 @@ pub fn uninstall_scheduled_task(_task_name: &str) -> Result<bool> {
 /// - Antigravity / cross-agent: `~/.agents/skills/agent-island/SKILL.md` and `~/.gemini/config/skills/agent-island/SKILL.md`
 pub fn install_agent_skills(config_root: &Path, island_exe: &Path) -> Result<Vec<PathBuf>> {
     let exe_str = island_exe.to_string_lossy().replace('\\', "/");
-    let skill_md = format!(
-        r#"---
-name: agent-island
-description: 当用户说"接入灵动岛"或需要把当前对话接入/登记到 Agent 灵动岛的某个项目时使用。
----
-
-# 接入 Agent 灵动岛
-
-把**当前对话**登记到用户指定的项目（不要依赖 PATH，直接使用下面绝对路径）：
-
-1. 查看已有项目：
-   `"{exe}" projects`
-2. 根据用户的话判断当前对话属于哪个项目：
-   - 若属于已有项目，记住它的 `<项目id>`。
-   - 若是新项目，先读该目录的 README，写一句不超过 12 个字的描述，再登记（不指定颜色，由灵动岛自动挑未占用的）：
-     `"{exe}" register <项目路径> --desc "<不超过12字的描述>"`
-3. 把当前对话绑定到该项目，并写一句当前在干什么的话：
-   `"{exe}" bind <项目id或路径> --title "<这个对话在干啥，一句话>"`
-   （若环境未自动识别当前会话，先用 `"{exe}" sessions` 查最近 24 小时的会话 ID，再补 `--session <id>`。）
-4. 运行自检，并只回复用户一句话结果：
-   `"{exe}" doctor --project <项目id或路径>`
-
-后续任务方向变化时，可随时更新当前对话的一句话摘要：
-`"{exe}" report --title "<现在在干啥>"`
-"#,
-        exe = exe_str
-    );
+    let skill_md = include_str!("../../../skills/connect-agent-island/SKILL.md")
+        .replace("%LOCALAPPDATA%/AgentIsland/bin/island.exe", &exe_str);
 
     let mut written = Vec::new();
     for rel in [
@@ -711,6 +751,11 @@ pub fn extract_codex_notify_exe(config_root: &Path) -> Option<PathBuf> {
     let raw = fs::read_to_string(&p).ok()?;
     let doc = raw.trim_start_matches('\u{FEFF}').parse::<DocumentMut>().ok()?;
     let arr = extract_toml_string_array(doc.get("notify"))?;
+    if let Some((_, inner)) = nested_island(&arr) {
+        let outer = PathBuf::from(&arr[0]);
+        if !outer.is_file() { return Some(outer); }
+        return inner.first().filter(|s| !s.is_empty()).map(PathBuf::from);
+    }
     if arr.iter().any(|s| s == HOOK_MARKER) {
         arr.first().filter(|s| !s.is_empty()).map(PathBuf::from)
     } else {

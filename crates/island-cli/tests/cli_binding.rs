@@ -59,6 +59,7 @@ fn cli_bind_projects_sessions_report_title_and_unbind_roundtrip() {
         .env_remove("CLAUDE_SESSION_ID")
         .env("ANTIGRAVITY_CONVERSATION_ID", "agy-conv-2")
         .env_remove("CODEX_THREAD_ID")
+        .env_remove("CODEX_SESSION_ID")
         .output()
         .unwrap();
     assert!(
@@ -109,6 +110,8 @@ fn cli_bind_projects_sessions_report_title_and_unbind_roundtrip() {
         .env("AGENT_ISLAND_HOME", &home)
         .env("CLAUDE_CODE_SESSION_ID", "claude-auto-1")
         .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+        .env_remove("CODEX_THREAD_ID")
+        .env_remove("CODEX_SESSION_ID")
         .output()
         .unwrap();
     assert!(unb.status.success());

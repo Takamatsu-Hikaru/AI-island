@@ -5,7 +5,9 @@ use island_core::http_client::{
 };
 use island_core::model::{IslandSnapshot, JoinBanner, JoinPhase, JumpResult};
 use island_core::paths::island_home;
-use island_core::server::{start_daemon, DaemonHandle, RunningDaemon};
+use island_core::server::{start_daemon, DaemonHandle, RunningDaemon, WindowAction};
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::broadcast::error::RecvError;
 use island_core::single_instance::{SingleInstanceGuard, DEFAULT_MUTEX_NAME};
 use island_core::win_jump::jump_to_session;
 use serde::{Deserialize, Serialize};
@@ -21,6 +23,53 @@ use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut,
 struct AppState {
     daemon: DaemonHandle,
     _running: Mutex<Option<RunningDaemon>>,
+}
+
+struct Visibility {
+    hidden: AtomicBool,
+    item: MenuItem<tauri::Wry>,
+}
+
+fn hidden(app: &AppHandle) -> bool {
+    app.try_state::<Visibility>().is_some_and(|v| v.hidden.load(Ordering::Acquire))
+}
+
+// All transitions run on the Tauri event loop. Only an explicit user action
+// restores a hidden island. No control of the system cursor is involved.
+fn set_hidden(app: &AppHandle, hide: bool) {
+    let Some(win) = app.get_webview_window("main") else { return };
+    let vis = app.state::<Visibility>();
+    if vis.hidden.load(Ordering::Acquire) == hide { return; }
+    if hide {
+        if win.hide().is_err() { return; }
+        vis.hidden.store(true, Ordering::Release);
+        if let Some(overlay) = app.get_webview_window("overlay") {
+            let _ = overlay.hide();
+        }
+        let _ = win.set_focusable(false);
+        let _ = app.emit("island:blur", ());
+        let _ = vis.item.set_text("显示灵动岛");
+    } else {
+        let daemon = &app.state::<AppState>().daemon;
+        let current = {
+            let mut store = daemon.store.lock().unwrap();
+            // Restore outstanding waits, never replay their temporary pop-up.
+            store.clear_alert();
+            store.snapshot(Utc::now(), true)
+        };
+        let _ = app.emit("island:snapshot", current);
+        if win.show().is_err() { return; }
+        vis.hidden.store(false, Ordering::Release);
+        let _ = vis.item.set_text("隐藏灵动岛");
+    }
+}
+
+fn toggle_expand(app: &AppHandle) {
+    if hidden(app) {
+        set_hidden(app, false);
+    } else {
+        let _ = app.emit("island:toggle-expand", ());
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -243,6 +292,7 @@ fn get_snapshot(state: State<'_, AppState>) -> IslandSnapshot {
 fn set_window_bounds(app: AppHandle, width: f64, height: f64, focusable: bool, focus: bool) {
     if let Some(win) = app.get_webview_window("main") {
         position_top_center(&win, width, height);
+        let focusable = focusable && !hidden(&app);
         let _ = win.set_focusable(focusable);
         if focusable && focus {
             let _ = win.set_focus();
@@ -428,6 +478,7 @@ fn show_overlay_window_noactivate(
 }
 
 fn trigger_jump_overlay(app: &AppHandle, color: &str, target_rect_phys: [i32; 4]) {
+    if hidden(app) { return; }
     let Some(overlay) = app.get_webview_window("overlay") else {
         return;
     };
@@ -608,10 +659,8 @@ pub fn run() {
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _shortcut, event| {
                     if event.state() == ShortcutState::Pressed {
-                        if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.show();
-                        }
-                        let _ = app.emit("island:toggle-expand", ());
+                        let handle = app.clone();
+                        let _ = app.run_on_main_thread(move || toggle_expand(&handle));
                     }
                 })
                 .build(),
@@ -639,22 +688,38 @@ pub fn run() {
             // Push snapshot updates instantaneously to frontend (zero polling)
             let mut rx = daemon.tx.subscribe();
             let app_handle = app.handle().clone();
+            let refresh = daemon.clone();
             tauri::async_runtime::spawn(async move {
-                while let Ok(snap) = rx.recv().await {
+                loop {
+                    let mut snap = match rx.recv().await {
+                        Ok(snapshot) => snapshot,
+                        Err(RecvError::Lagged(_)) => {
+                            rx = refresh.tx.subscribe();
+                            refresh.snapshot()
+                        }
+                        Err(RecvError::Closed) => break,
+                    };
+                    if hidden(&app_handle) { snap.alert = None; }
                     let _ = app_handle.emit("island:snapshot", snap);
                 }
             });
 
-            // Reveal existing instance when a second instance sends POST /v1/show
             let mut show_rx = daemon.show_tx.subscribe();
             let show_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                while show_rx.recv().await.is_ok() {
-                    if let Some(win) = show_app.get_webview_window("main") {
-                        let _ = win.show();
-                        let _ = win.set_always_on_top(true);
-                    }
-                    let _ = show_app.emit("island:toggle-expand", ());
+                loop {
+                    let action = match show_rx.recv().await {
+                        Ok(action) => action,
+                        Err(RecvError::Lagged(_)) => continue,
+                        Err(RecvError::Closed) => break,
+                    };
+                    let handle = show_app.clone();
+                    let _ = show_app.run_on_main_thread(move || match action {
+                        WindowAction::SecondInstance if !hidden(&handle) => toggle_expand(&handle),
+                        WindowAction::SecondInstance => (),
+                        WindowAction::Hide => set_hidden(&handle, true),
+                        WindowAction::Show => set_hidden(&handle, false),
+                    });
                 }
             });
 
@@ -685,20 +750,16 @@ pub fn run() {
             // System tray menu
             let toggle_item = MenuItem::with_id(app, "toggle", "展开 / 收起 (Ctrl+Alt+Space)", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出 Agent 灵动岛", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&toggle_item, &quit_item])?;
+            let visibility = MenuItem::with_id(app, "visibility", "隐藏灵动岛", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&toggle_item, &visibility, &quit_item])?;
+            app.manage(Visibility { hidden: AtomicBool::new(false), item: visibility });
 
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&menu)
                 .tooltip("Agent 灵动岛")
                 .on_menu_event(|app, event| match event.id.as_ref() {
-                    "toggle" => {
-                        if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.show();
-                            let _ = win.set_focusable(true);
-                            let _ = win.set_focus();
-                        }
-                        let _ = app.emit("island:toggle-expand", ());
-                    }
+                    "toggle" => toggle_expand(app),
+                    "visibility" => set_hidden(app, !hidden(app)),
                     "quit" => {
                         app.exit(0);
                     }

@@ -2,7 +2,7 @@ use crate::adapters::{clean_display_text, clip_text, is_harness_drifted};
 use crate::model::*;
 use crate::paths::{display_path, infer_project_desc, infer_project_name, is_same_or_subpath, normalize_path_key, to_wsl_path};
 use anyhow::{Context, Result};
-use chrono::{DateTime, Datelike, Duration, Local, Utc};
+use chrono::{DateTime, Duration, Local, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -15,7 +15,7 @@ const MAX_UNBOUND_SESSIONS: usize = 200;
 const UNBOUND_SESSION_TTL_HOURS: i64 = 24;
 const STALE_ACTIVE_SECONDS: i64 = 600; // 10 min with no events -> uncertain (computed on demand in snapshot)
 /// A recovered/hydrated conversation that finished longer ago than this is history, not "可以收了".
-const RECOVERED_DONE_MAX_AGE_HOURS: i64 = 2;
+const DONE_MAX_AGE_HOURS: i64 = 2;
 /// A recovered/hydrated conversation with no events for longer than this is not current in any state.
 const RECOVERED_ANY_MAX_AGE_HOURS: i64 = 24;
 
@@ -25,8 +25,12 @@ fn is_current_session(s: &AgentSession, now: DateTime<Utc>) -> bool {
     if s.updated_at < now - Duration::hours(RECOVERED_ANY_MAX_AGE_HOURS) {
         return false;
     }
-    !(s.mode == AgentMode::Sleep
-        && s.updated_at < now - Duration::hours(RECOVERED_DONE_MAX_AGE_HOURS))
+    !expired(s, now)
+}
+
+fn expired(s: &AgentSession, now: DateTime<Utc>) -> bool {
+    s.mode == AgentMode::Sleep && !has_wait(s)
+        && s.updated_at <= now - Duration::hours(DONE_MAX_AGE_HOURS)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -61,6 +65,9 @@ pub struct IslandStore {
     unbound_sessions: HashMap<String, AgentSession>,
     gone_sessions: HashMap<String, DateTime<Utc>>,
     exec_parents: HashMap<String, String>,
+    // A project can opt in to quiet directory segments without changing the registry.
+    quiet_dirs: HashMap<String, Vec<String>>,
+    codex_meta: HashMap<String, crate::adapters::codex::CodexSessionMeta>,
     pending_titles: HashMap<String, (String, u8)>,
     todos: Vec<TodoItem>,
     prefs: Prefs,
@@ -69,6 +76,7 @@ pub struct IslandStore {
     fresh_project_id: Option<String>,
     harness_colors: HashMap<String, String>,
     next_fallback_color: usize,
+    expiry: tokio::sync::watch::Sender<Option<DateTime<Utc>>>,
     event_log: Option<fs::File>,
 }
 
@@ -86,6 +94,8 @@ impl IslandStore {
         state_file.gone.retain(|_, ts| *ts >= gone_cutoff);
 
         let mut store = Self {
+            quiet_dirs: read_json_or_default(&home.join("quiet-dirs.json"))?,
+            codex_meta: HashMap::new(),
             home,
             daemon_port,
             projects: registry.projects,
@@ -102,6 +112,7 @@ impl IslandStore {
             fresh_project_id: None,
             harness_colors: HashMap::new(),
             next_fallback_color: 0,
+            expiry: tokio::sync::watch::channel(None).0,
             event_log: None,
         };
 
@@ -327,7 +338,7 @@ impl IslandStore {
             .find(|p| p.id.to_ascii_lowercase() == lower || p.name.to_ascii_lowercase() == lower)
     }
 
-    /// Bind a specific agent conversation session to a project (auto-registering if target is an unregistered path).
+    /// Bind a conversation, registering a new local directory if needed.
     /// Immediately promotes the session from the unbound pool (or re-homes from another project) so it shows up at once.
     pub fn bind_session(&mut self, req: BindSessionRequest) -> Result<BindSessionResult> {
         let sid = req.session_id.trim().to_string();
@@ -342,6 +353,13 @@ impl IslandStore {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
 
+        // IDs are unique. A display name can be shared by several repositories.
+        let target = req.project.trim();
+        if !self.projects.iter().any(|p| p.id == target)
+            && self.projects.iter().filter(|p| p.name.eq_ignore_ascii_case(target)).count() > 1
+        {
+            anyhow::bail!("项目名有多个匹配，请指定项目 ID 或完整路径");
+        }
         // Resolve or auto-register project
         let (project, project_created) = if let Some(existing) = self.find_project(&req.project) {
             (existing.clone(), false)
@@ -352,7 +370,7 @@ impl IslandStore {
                 || req.project.contains(':')
                 || req.project == "."
                 || p.exists();
-            if looks_like_path {
+            if looks_like_path && p.is_dir() {
                 self.register_project(RegisterProjectRequest {
                     path: req.project.clone(),
                     name: None,
@@ -372,7 +390,7 @@ impl IslandStore {
             .unwrap_or_default();
         let final_title = title_clean.clone().unwrap_or(existing_title);
 
-        let binding = SessionBinding {
+        let mut binding = SessionBinding {
             harness: harness.clone(),
             session_id: sid.clone(),
             project_id: project.id.clone(),
@@ -384,11 +402,16 @@ impl IslandStore {
         if let Some(pos) = self.bindings.iter().position(|b| {
             b.session_id == sid && (normalize_harness(&b.harness) == harness || b.harness.is_empty())
         }) {
-            self.bindings[pos] = binding.clone();
+            if self.bindings[pos].project_id == binding.project_id && self.bindings[pos].title == binding.title {
+                binding = self.bindings[pos].clone();
+            } else {
+                self.bindings[pos] = binding.clone();
+                self.save_bindings()?;
+            }
         } else {
             self.bindings.push(binding.clone());
+            self.save_bindings()?;
         }
-        self.save_bindings()?;
         let _ = self.resolve_harness_color(&harness);
 
         let target_key = format!("{}:{}", project.id, sid);
@@ -746,6 +769,49 @@ impl IslandStore {
         None
     }
 
+    pub(crate) fn knows_codex(&self, sid: &str) -> bool {
+        self.codex_meta.contains_key(sid)
+    }
+
+    /// A file header may arrive after notify. Retract only a speculative completion,
+    /// never a user binding, explicit report or outstanding request.
+    pub(crate) fn note_codex_meta(&mut self, meta: crate::adapters::codex::CodexSessionMeta) -> bool {
+        let sid = &meta.session_id;
+        let mut removed = false;
+        if (meta.is_exec || meta.is_guardian || meta.parent_thread_id.is_some())
+            && self.find_binding("codex", sid).is_none()
+        {
+            self.sessions.retain(|_, s| {
+                let retract = s.id == *sid && s.harness == "codex" && s.source == "hook"
+                    && s.mode == AgentMode::Sleep;
+                removed |= retract;
+                !retract
+            });
+        }
+        self.codex_meta.insert(sid.clone(), meta);
+        removed
+    }
+
+    fn quiet_path(&self, project: &str, cwd: Option<&str>) -> bool {
+        let (Some(names), Some(path)) = (self.quiet_dirs.get(project), cwd) else {
+            return false;
+        };
+        normalize_path_key(path).split('/').any(|part| {
+            !part.is_empty() && names.iter().any(|name| part.eq_ignore_ascii_case(name))
+        })
+    }
+
+    /// Batch work lives in the same bounded pool as other discoverable sessions.
+    /// An outstanding wait is the sole temporary exception.
+    fn park_batch(&mut self, key: &str, ev: AttentionEvent, harness: String) -> bool {
+        let removed = self.sessions.remove(key).is_some();
+        if removed && self.alert.as_ref().is_some_and(|a| a.session_id == ev.session_id) {
+            self.alert = None;
+        }
+        self.ingest_unbound_event(ev, harness);
+        removed
+    }
+
     /// Ingest an inbound AttentionEvent. Returns true if it matched a registered project and mutated state.
     pub fn apply_event(&mut self, ev: AttentionEvent) -> bool {
         self.apply_event_inner(ev, true)
@@ -754,6 +820,24 @@ impl IslandStore {
     fn apply_event_inner(&mut self, mut ev: AttentionEvent, persist_log: bool) -> bool {
         let harness = normalize_harness(&ev.harness);
         let sid_raw = ev.session_id.clone();
+
+        let manual = matches!(ev.source.as_deref(), Some("cli" | "remote"))
+            || ev.remote_host.is_some() || ev.project_id.is_some();
+        if harness == "codex" && !manual && ev.source.as_deref() == Some("hook") {
+            if let Some(meta) = self.codex_meta.get(&sid_raw) {
+                if meta.is_guardian {
+                    return false;
+                }
+                ev.is_executor |= meta.is_exec;
+                if let Some(parent) = &meta.parent_thread_id {
+                    ev.parent_session_id = Some(parent.clone());
+                    ev.subagent_done = ev.mode == AgentMode::Sleep;
+                }
+                if ev.cwd.is_none() {
+                    ev.cwd = Some(meta.cwd.clone());
+                }
+            }
+        }
 
         // Persist dispatching parent relationship for `codex exec` child hooks so subsequent
         // watcher events for the same exec session continue nesting under the parent conversation.
@@ -768,33 +852,58 @@ impl IslandStore {
 
         let is_explicitly_bound = !sid_raw.is_empty() && self.find_binding(&harness, &sid_raw).is_some();
 
-        // Non-interactive executor sessions (e.g., `codex exec`) MUST NOT appear as top-level agents
-        // unless explicitly bound via `island bind`. If a dispatching parent conversation is known
-        // (via env or persisted `exec_parents`), nest under that parent; otherwise hide completely.
-        if ev.is_executor && !is_explicitly_bound {
-            let effective_parent = ev
-                .parent_session_id
-                .clone()
-                .filter(|s| !s.is_empty())
-                .or_else(|| self.exec_parents.get(&sid_raw).cloned());
-            if let Some(parent_id) = effective_parent {
-                ev.parent_session_id = Some(parent_id.clone());
-                if ev.mode == AgentMode::Sleep {
-                    ev.subagent_done = true;
-                }
-                let _ = self.resolve_harness_color(&harness);
-                if let Some(parent) = self.sessions.values_mut().find(|s| s.id == parent_id) {
-                    apply_subagent_update(parent, &ev, &harness);
-                    return true;
-                }
-            }
-            return false;
+        // Reuse dispatch information even for a later notify with no inherited env.
+        if harness == "codex" && !manual && self.exec_parents.contains_key(&sid_raw) {
+            ev.is_executor = true;
         }
-
-        // If an explicitly bound executor had a parent_session_id attached, promote it to top-level.
-        if ev.is_executor && is_explicitly_bound {
+        if is_explicitly_bound || (manual && ev.is_executor) {
             ev.parent_session_id = None;
             ev.subagent_done = false;
+        } else if ev.is_executor {
+            ev.parent_session_id = ev.parent_session_id.filter(|id| !id.is_empty())
+                .or_else(|| self.exec_parents.get(&sid_raw).cloned());
+            ev.subagent_done = ev.mode == AgentMode::Sleep;
+        }
+
+        // Keep child work inside its live parent. A waiting child raises the
+        // parent's visible priority without overwriting the parent's own state.
+        if harness == "codex" && !is_explicitly_bound {
+            if let Some(parent_id) = &ev.parent_session_id {
+                if ev.metadata_only { return false; }
+                let parent_key = self.sessions.iter()
+                    .find(|(_, s)| &s.id == parent_id && !s.gone)
+                    .map(|(key, _)| key.clone());
+                if let Some(parent_key) = parent_key {
+                    // A request may have arrived before the first file header.
+                    // When we learn its parent, don't leave a second, stuck wait.
+                    if let Some((key, row)) = self.sessions.iter()
+                        .find(|(_, s)| s.id == sid_raw && s.harness == harness && s.source == "hook")
+                    {
+                        if row.updated_at > ev.timestamp || *key == parent_key { return false; }
+                        let key = key.clone();
+                        self.sessions.remove(&key);
+                        if self.alert.as_ref().is_some_and(|a| a.session_id == sid_raw) {
+                            self.alert = None;
+                        }
+                    }
+                    let parent = self.sessions.get_mut(&parent_key).unwrap();
+                    let was_waiting = has_wait(parent);
+                    apply_subagent_update(parent, &ev, &harness);
+                    if !was_waiting && has_wait(parent) {
+                        self.alert = Some(AlertBanner {
+                            project_id: parent.project_id.clone(),
+                            session_id: parent.id.clone(),
+                            triggered_at: ev.timestamp,
+                        });
+                    } else if !has_wait(parent) && self.alert.as_ref().is_some_and(|a| a.session_id == parent.id) {
+                        self.alert = None;
+                    }
+                    return true;
+                }
+                // Orphans should never turn into ordinary top-level completions.
+                ev.is_executor = true;
+                ev.parent_session_id = None;
+            }
         }
 
         let lookup_sid = ev
@@ -849,6 +958,27 @@ impl IslandStore {
             return false;
         }
 
+        // Late completions must not clear a newer turn's wait or activity.
+        if ev.parent_session_id.is_none() {
+            if self.sessions.get(&key).is_some_and(|s| s.updated_at > ev.timestamp) {
+                return false;
+            }
+            if !manual && !is_explicitly_bound {
+                let cwd = ev.cwd.as_deref()
+                    .or_else(|| ev.terminal.as_ref()?.cwd.as_deref())
+                    .or_else(|| self.sessions.get(&key)?.cwd.as_deref());
+                if ev.is_executor || self.quiet_path(&project_id, cwd) {
+                    if self.unbound_sessions.get(&format!("{}:{}", harness, sid))
+                        .is_some_and(|s| s.updated_at > ev.timestamp) {
+                        return false;
+                    }
+                    if ev.mode != AgentMode::Wait {
+                        return self.park_batch(&key, ev, harness);
+                    }
+                    self.unbound_sessions.remove(&format!("{}:{}", harness, sid));
+                }
+            }
+        }
         if persist_log {
             let _ = self.append_event_log(&ev);
         }
@@ -914,7 +1044,7 @@ impl IslandStore {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| short.clone());
 
-        let prev_mode = self.sessions.get(&key).map(|s| s.mode);
+        let was_waiting = self.sessions.get(&key).is_some_and(has_wait);
         let pending_title = self.pending_titles.get(&sid).cloned();
 
         let session = self.sessions.entry(key.clone()).or_insert_with(|| {
@@ -1012,13 +1142,13 @@ impl IslandStore {
         }
 
         // Only transition into Wait triggers the "call you" alert banner
-        if ev.mode == AgentMode::Wait && prev_mode != Some(AgentMode::Wait) {
+        if has_wait(session) && !was_waiting {
             self.alert = Some(AlertBanner {
                 project_id: project_id.clone(),
                 session_id: sid,
                 triggered_at: ev.timestamp,
             });
-        } else if ev.mode != AgentMode::Wait {
+        } else if !has_wait(session) {
             // If the waiting agent resumed or finished, clear its alert
             if let Some(a) = &self.alert {
                 if a.project_id == project_id && a.session_id == sid {
@@ -1202,7 +1332,7 @@ impl IslandStore {
     pub fn mark_project_seen(&mut self, project_id: &str) -> Vec<String> {
         let mut retiring = Vec::new();
         for (key, s) in &mut self.sessions {
-            if s.project_id == project_id && s.mode == AgentMode::Sleep && !s.gone && !s.leaving {
+            if s.project_id == project_id && s.mode == AgentMode::Sleep && !has_wait(s) && !s.gone && !s.leaving {
                 s.leaving = true;
                 retiring.push(key.clone());
             }
@@ -1289,6 +1419,7 @@ impl IslandStore {
     ) -> usize {
         let pre_existing: HashSet<String> = self.sessions.keys().cloned().collect();
         let mut applied = 0usize;
+        let live_alert = self.alert.clone();
         for ev in events {
             if self.apply_event_inner(ev, false) {
                 applied += 1;
@@ -1307,14 +1438,15 @@ impl IslandStore {
             // Drop stale/abandoned subagents whose last event is far older than the parent's latest event
             // or older than 15 minutes at recovery time.
             s.subs.retain(|sub| {
-                sub.updated_at + Duration::minutes(5) >= s.updated_at
-                    && sub.updated_at >= sub_stale_cutoff
+                sub.mode == AgentMode::Wait || (sub.updated_at + Duration::minutes(5) >= s.updated_at
+                    && sub.updated_at >= sub_stale_cutoff)
             });
             true
         });
 
-        // Never pop stale alerts on cold boot recovery
-        self.alert = None;
+        // Never replace a live wait with stale recovery alerts.
+        self.alert = live_alert.filter(|a| self.sessions
+            .get(&format!("{}:{}", a.project_id, a.session_id)).is_some_and(has_wait));
         applied
     }
 
@@ -1446,11 +1578,11 @@ impl IslandStore {
         let mut list: Vec<&AgentSession> = self
             .sessions
             .values()
-            .filter(|s| s.project_id == project_id && !s.gone)
+            .filter(|s| s.project_id == project_id && !s.gone && !expired(s, Utc::now()))
             .collect();
         list.sort_by(|a, b| {
-            let pa = session_priority(a.mode);
-            let pb = session_priority(b.mode);
+            let pa = session_priority(visible_mode(a));
+            let pb = session_priority(visible_mode(b));
             pa.cmp(&pb).then_with(|| b.updated_at.cmp(&a.updated_at))
         });
         list.into_iter().next()
@@ -1464,14 +1596,32 @@ impl IslandStore {
     ) -> Option<&AgentSession> {
         if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
             let key = format!("{}:{}", project_id, sid);
-            if let Some(s) = self.sessions.get(&key) {
+            if let Some(s) = self.sessions.get(&key).filter(|s| !s.gone && !expired(s, Utc::now())) {
                 return Some(s);
             }
         }
         self.best_session_for_project(project_id)
     }
 
+    pub(crate) fn expiry_changes(&self) -> tokio::sync::watch::Receiver<Option<DateTime<Utc>>> {
+        self.expiry.subscribe()
+    }
+
+    fn schedule_expiry(&self) {
+        let next = self.sessions.values()
+            .filter(|s| !s.gone && s.mode == AgentMode::Sleep && !has_wait(s))
+            .map(|s| s.updated_at + Duration::hours(DONE_MAX_AGE_HOURS))
+            .min();
+        self.expiry.send_if_modified(|current| {
+            if *current == next { return false; }
+            *current = next;
+            true
+        });
+    }
+
     pub fn snapshot(&mut self, now: DateTime<Utc>, daemon_ok: bool) -> IslandSnapshot {
+        self.sessions.retain(|_, s| !expired(s, now));
+        self.schedule_expiry();
         self.prune_old_done_todos(now);
 
         let projects_clone = self.projects.clone();
@@ -1484,8 +1634,8 @@ impl IslandStore {
                 .cloned()
                 .collect();
             sess.sort_by(|a, b| {
-                session_priority(a.mode)
-                    .cmp(&session_priority(b.mode))
+                session_priority(visible_mode(a))
+                    .cmp(&session_priority(visible_mode(b)))
                     .then_with(|| b.updated_at.cmp(&a.updated_at))
             });
 
@@ -1503,7 +1653,11 @@ impl IslandStore {
             for s in sess {
                 let color = self.resolve_harness_color(&s.harness);
                 // On-demand Uncertain evaluation (zero polling timers!)
-                let (eff_mode, eff_short, eff_label) = if is_harness_drifted(&s.harness) {
+                let (eff_mode, eff_short, eff_label) = if let Some(child) = s.subs.iter()
+                    .find(|child| s.mode != AgentMode::Wait && child.mode == AgentMode::Wait)
+                {
+                    (AgentMode::Wait, "子任务等你".into(), child.label.clone())
+                } else if s.mode != AgentMode::Wait && is_harness_drifted(&s.harness) {
                     (
                         AgentMode::Uncertain,
                         "不确定".to_string(),
@@ -1746,22 +1900,29 @@ pub fn collect_recovery_events(user_home: &Path) -> Vec<AttentionEvent> {
     if codex_sessions.exists() {
         let index_titles = crate::adapters::codex::load_session_index_titles(&codex_dir);
         let mut files = Vec::new();
-        collect_recent_codex_files(&codex_sessions, cutoff, &mut files);
+        // A resumed thread is appended to its original creation-day directory.
+        // Filter on the file mtime, not the directory date. Read recent headers
+        // before capping tails so bulk exec jobs cannot crowd out conversations.
+        collect_recent_files(&codex_sessions, cutoff, ".jsonl", &mut files);
+        files.sort_by_cached_key(|p| std::cmp::Reverse(p.metadata().and_then(|m| m.modified()).ok()));
         let mut main_files = Vec::new();
         let mut sub_files = Vec::new();
-        for fp in files.into_iter().take(80) {
+        let mut exec_files = Vec::new();
+        for fp in files {
             if let Some(meta) = read_first_codex_meta(&fp) {
                 if meta.is_guardian {
                     continue;
                 }
-                if meta.parent_thread_id.is_some() {
+                if meta.is_exec {
+                    exec_files.push((fp, meta));
+                } else if meta.parent_thread_id.is_some() {
                     sub_files.push((fp, meta));
                 } else {
                     main_files.push((fp, meta));
                 }
             }
         }
-        for (fp, meta) in main_files.into_iter().chain(sub_files.into_iter()) {
+        for (fp, meta) in main_files.into_iter().chain(sub_files).chain(exec_files).take(80) {
             if meta.parent_thread_id.is_none() {
                 if let Some(t) = index_titles.get(&meta.session_id) {
                     out.push(crate::adapters::codex::make_session_title_event(
@@ -2076,76 +2237,6 @@ fn find_dsh_session_file(dsh_sessions: &Path, session_id: &str) -> Option<PathBu
     None
 }
 
-/// Fast date-pruned traversal of `~/.codex/sessions/YYYY/MM/DD/`: skips date directories
-/// older than 2 days so 4,000+ historical rollouts are never `stat()`ed during cold startup.
-fn collect_recent_codex_files(
-    codex_sessions: &Path,
-    cutoff: std::time::SystemTime,
-    out: &mut Vec<PathBuf>,
-) {
-    let today = Local::now().date_naive();
-    let min_date = today - Duration::days(2);
-
-    let Ok(entries) = fs::read_dir(codex_sessions) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_file() {
-            if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
-                if name.to_ascii_lowercase().ends_with(".jsonl") {
-                    if let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) {
-                        if mtime >= cutoff {
-                            out.push(p);
-                        }
-                    }
-                }
-            }
-            continue;
-        }
-        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if let Ok(year) = name.parse::<i32>() {
-            if year < min_date.year() {
-                continue;
-            }
-            let Ok(months) = fs::read_dir(&p) else {
-                continue;
-            };
-            for m_ent in months.flatten() {
-                let mp = m_ent.path();
-                let m_name = mp.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                if let Ok(month) = m_name.parse::<u32>() {
-                    if year == min_date.year() && month < min_date.month() {
-                        continue;
-                    }
-                    let Ok(days) = fs::read_dir(&mp) else {
-                        continue;
-                    };
-                    for d_ent in days.flatten() {
-                        let dp = d_ent.path();
-                        let d_name = dp.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                        if let Ok(day) = d_name.parse::<u32>() {
-                            if let Some(date) = chrono::NaiveDate::from_ymd_opt(year, month, day) {
-                                if date < min_date {
-                                    continue;
-                                }
-                            }
-                        }
-                        collect_recent_files(&dp, cutoff, ".jsonl", out);
-                    }
-                } else {
-                    collect_recent_files(&mp, cutoff, ".jsonl", out);
-                }
-            }
-        } else {
-            // Non-date subdir (e.g. test fixtures)
-            collect_recent_files(&p, cutoff, ".jsonl", out);
-        }
-    }
-}
-
 /// Fast targeted lookup of `~/.gemini/antigravity/brain/<conv-id>/.system_generated/logs/transcript.jsonl`
 /// without recursively traversing artifacts/images/scratch subtrees!
 fn collect_recent_agy_transcripts(
@@ -2177,11 +2268,19 @@ fn collect_recent_agy_transcripts(
     }
 }
 
+fn has_wait(s: &AgentSession) -> bool {
+    s.mode == AgentMode::Wait || s.subs.iter().any(|child| child.mode == AgentMode::Wait)
+}
+
+fn visible_mode(s: &AgentSession) -> AgentMode {
+    if has_wait(s) { AgentMode::Wait } else { s.mode }
+}
+
 fn project_score(sess: &[AgentSession]) -> u8 {
     if sess.is_empty() {
         return 3;
     }
-    if sess.iter().any(|s| s.mode == AgentMode::Wait) {
+    if sess.iter().any(has_wait) {
         return 0;
     }
     if sess.iter().any(|s| s.mode != AgentMode::Sleep) {
@@ -2303,6 +2402,9 @@ fn apply_subagent_update(parent: &mut AgentSession, ev: &AttentionEvent, harness
     } else {
         ev.session_id.clone()
     };
+    if parent.subs.iter().any(|s| s.id == sub_id && s.updated_at > ev.timestamp) {
+        return;
+    }
     if ev.subagent_done {
         parent.subs.retain(|s| s.id != sub_id);
     } else {
@@ -2327,7 +2429,11 @@ fn apply_subagent_update(parent: &mut AgentSession, ev: &AttentionEvent, harness
             });
         }
     }
-    parent.updated_at = ev.timestamp;
+    // Child traffic must not extend a finished parent's lifetime.
+    if parent.mode.is_active() {
+        parent.updated_at = parent.updated_at.max(ev.timestamp);
+    }
+    if has_wait(parent) { parent.leaving = false; }
 }
 
 fn collect_recent_files(
@@ -2341,7 +2447,9 @@ fn collect_recent_files(
     };
     for entry in entries.flatten() {
         let p = entry.path();
-        if p.is_dir() {
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_symlink() { continue; }
+        if kind.is_dir() {
             collect_recent_files(&p, cutoff, suffix, out);
         } else if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
             if name.to_ascii_lowercase().ends_with(suffix) {
@@ -2355,7 +2463,7 @@ fn collect_recent_files(
     }
 }
 
-fn read_first_codex_meta(path: &Path) -> Option<crate::adapters::codex::CodexSessionMeta> {
+pub(crate) fn read_first_codex_meta(path: &Path) -> Option<crate::adapters::codex::CodexSessionMeta> {
     use std::io::{BufRead, BufReader};
     let f = fs::File::open(path).ok()?;
     let reader = BufReader::new(f);

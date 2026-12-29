@@ -160,6 +160,12 @@ fn handle_changed_path(
             }
         };
         if let Some(meta) = meta {
+            if is_first_meta {
+                let mut guard = store.lock().unwrap();
+                if guard.note_codex_meta(meta.clone()) {
+                    let _ = tx.send(guard.snapshot(chrono::Utc::now(), true));
+                }
+            }
             if meta.is_guardian {
                 return; // Completely ignore guardian review subthreads!
             }
