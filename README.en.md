@@ -47,7 +47,9 @@ In any Claude Code / Codex / Antigravity conversation, say:
 
 > Connect this to the island — it's the xxx project (接入灵动岛)
 
-The agent binds **this conversation** to that project itself: for a new project it reads the README, writes a one-line description, picks an unused color and runs a self-check. From then on the conversation's state shows up on the island.
+The agent binds **this conversation** in one call. A project root also works for a new project. The result indicates whether the conversation is listed, waiting for activity, or saved while the island is offline.
+
+If several conversations share a directory, specify the current one with `--harness codex --session <session ID>`. Binding again keeps the title unless you pass `--title`.
 
 Or by hand:
 
@@ -71,11 +73,16 @@ island doctor --project billing
 | herdr / Orca | ✓ | ✓ | ✓ | back to the window |
 | Anything else | push with `island report` or `POST /v1/event` |||
 
-Codex review threads are hidden; work an agent hands off with `codex exec` is nested under the conversation that dispatched it.
+## Fewer interruptions
 
-## Keys
+- Codex review threads stay hidden. Dispatched `codex exec` tasks appear under their parent. Automatic executors without a parent stay out of the list unless they need input or you bind them explicitly.
+- Completed conversations leave the list after two hours. Pending requests are exempt. Bindings remain in place.
+- No directories are quiet by default. For example, put `{"billing":["generated"]}` in `~/.agent-island/quiet-dirs.json` and restart. Only the `billing` project matches, and only when a full directory name in the working path is `generated`. Explicit bindings, direct reports and pending requests still appear.
+- Hide the island from the system tray or run `island hide`. Status updates continue without popups. Use the tray or `island show` to see the latest state without replaying old alerts. Restarting the app restores visibility.
 
-- `Ctrl + Alt + Space`: expand / collapse
+## Shortcuts
+
+- `Ctrl + Alt + Space` expands or collapses the island. When hidden, press it once to restore the capsule.
 - Expanded: `↑` `↓` pick a project, `Enter` details, `Esc` collapse
 - Details: `↑` `↓` switch conversation, `Enter` go
 - Right-click a project card: rename, recolor, remove; right-click the island: day / night
@@ -92,6 +99,8 @@ bash remote-report.sh train codex wait "loss exploded, come look" gpu-box   # tr
 ```
 
 ## How it works
+
+[Performance measurements and reproduction steps](PERFORMANCE.md) · Ordinary progress updates share a refresh during bursts. Requests for input bypass the delay.
 
 - Claude Code hooks and Codex notify push events; OS file watching (`ReadDirectoryChangesW`) on each tool's session files fills in the rest. No polling; idle CPU is essentially zero.
 - The local service listens on `127.0.0.1` only; state and todos live in `~/.agent-island/`.

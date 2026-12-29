@@ -37,6 +37,10 @@ enum Commands {
         #[command(subcommand)]
         harness: HookHarness,
     },
+    /// Hide the island without stopping monitoring
+    Hide,
+    /// Restore the island without toggling expansion
+    Show,
     /// Bind the current (or specified) agent conversation session to a project
     Bind {
         /// Registered project ID or directory path (auto-registers path if new)
@@ -378,6 +382,11 @@ fn run_command(cmd: Commands) -> Result<()> {
 
     match cmd {
         Commands::Hook { .. } => unreachable!(),
+        Commands::Hide | Commands::Show => {
+            let action = if matches!(cmd, Commands::Hide) { "hide" } else { "show" };
+            post_json_fast(port, &format!("/v1/window/{action}"), &json!({}), 600)
+                .map_err(|e| anyhow::anyhow!("桌面端未响应 ({e})"))?;
+        }
         Commands::Bind {
             target,
             title,
@@ -393,31 +402,37 @@ fn run_command(cmd: Commands) -> Result<()> {
                 harness: detected_harness,
                 title,
             };
-            match post_json_fast(port, "/v1/bind", &req, 600) {
+            let online = is_daemon_pid_alive(&home);
+            match post_json_fast(port, "/v1/bind", &req, if online { 3000 } else { 150 }) {
                 Ok(body) => {
                     if as_json {
                         println!("{}", body);
                     } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
                         println!(
-                            "bound {} ({}) -> {} [promoted={}]",
-                            v["binding"]["session_id"].as_str().unwrap_or(&req.session_id),
-                            v["binding"]["harness"].as_str().unwrap_or(&req.harness),
+                            "已绑定到 {}（{}），{}",
                             v["project"]["name"].as_str().unwrap_or(&req.project),
-                            v["promoted"].as_bool().unwrap_or(false)
+                            req.harness,
+                            if v["visible"] == true { "当前已显示" } else { "等待下次活动" }
                         );
                     } else {
                         println!("{}", body);
                     }
                 }
+                // Do not turn a rejected or slow online request into a competing disk write.
+                Err(e) if e.starts_with("unexpected HTTP")
+                    || (online && get_json_fast::<serde_json::Value>(port, "/health", 500).is_ok()) => {
+                    anyhow::bail!("接入未确认，请检查项目 ID 或路径及当前会话 ({e})");
+                }
                 Err(_) => {
                     let mut store = IslandStore::load(home, port)?;
-                    let res = store.bind_session_with_user_home(req, dirs::home_dir().as_deref())?;
+                    let res = store.bind_session(req)?;
                     if as_json {
                         println!(
                             "{}",
                             serde_json::to_string_pretty(&json!({
                                 "ok": true,
                                 "offline": true,
+                                "visible": false,
                                 "binding": res.binding,
                                 "project": res.project,
                                 "project_created": res.project_created,
@@ -426,8 +441,7 @@ fn run_command(cmd: Commands) -> Result<()> {
                         );
                     } else {
                         println!(
-                            "bound {} ({}) -> {} (offline)",
-                            res.binding.session_id, res.binding.harness, res.project.name
+                            "已绑定到 {}（{}），桌面端未运行", res.project.name, res.binding.harness
                         );
                     }
                 }
@@ -975,7 +989,7 @@ fn resolve_project_arg_for_bind(raw: &str) -> String {
 }
 
 /// Auto-detect current conversation session ID & harness from environment variables,
-/// falling back to the latest active top-level Codex rollout matching current directory.
+/// falling back only to a unique recent Codex main thread in this directory.
 fn detect_current_session(
     explicit_session: Option<String>,
     explicit_harness: Option<String>,
@@ -987,36 +1001,30 @@ fn detect_current_session(
             .filter(|v| !v.is_empty())
     };
 
-    let (auto_sid, auto_harness) = if let Some(sid) =
-        env_nonempty("CLAUDE_CODE_SESSION_ID").or_else(|| env_nonempty("CLAUDE_SESSION_ID"))
-    {
-        (Some(sid), Some("claude".to_string()))
-    } else if let Some(sid) = env_nonempty("ANTIGRAVITY_CONVERSATION_ID") {
-        (Some(sid), Some("antigravity".to_string()))
-    } else if let Some(sid) =
-        env_nonempty("CODEX_THREAD_ID").or_else(|| env_nonempty("CODEX_SESSION_ID"))
-    {
-        (Some(sid), Some("codex".to_string()))
-    } else if let Some(sid) = env_nonempty("DSH_SESSION_ID") {
-        (Some(sid), Some("deepseek".to_string()))
+    let hint = explicit_harness.as_deref().map(|h| h.trim().to_ascii_lowercase());
+    let allow = |h: &str| hint.as_deref().is_none_or(|requested| h == requested);
+    let mut candidates = [
+        ("claude", env_nonempty("CLAUDE_CODE_SESSION_ID").or_else(|| env_nonempty("CLAUDE_SESSION_ID"))),
+        ("antigravity", env_nonempty("ANTIGRAVITY_CONVERSATION_ID")),
+        ("codex", env_nonempty("CODEX_THREAD_ID").or_else(|| env_nonempty("CODEX_SESSION_ID"))),
+        ("deepseek", env_nonempty("DSH_SESSION_ID")),
+    ].into_iter().filter_map(|(h, id)| Some((id?, h))).filter(|(_, h)| allow(h));
+    let candidate = candidates.next();
+    if candidates.next().is_some() {
+        anyhow::bail!("检测到多个工具的会话 ID，请用 --harness 指定当前工具");
+    }
+    let (auto_sid, auto_harness) = if let Some((sid, h)) = candidate {
+        (Some(sid), Some(h.to_string()))
+    } else if allow("codex") && explicit_session.is_none() {
+        let sessions = env_nonempty("CODEX_HOME").map(PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|p| p.join(".codex")));
+        let sid = sessions.and_then(|root| {
+            let cwd = std::env::current_dir().ok()?;
+            codex::find_latest_rollout_session_for_cwd(&root.join("sessions"), &cwd.to_string_lossy())
+        });
+        (sid, Some("codex".to_string()))
     } else {
-        // Fallback: latest top-level Codex rollout for current directory
-        let codex_dir = env_nonempty("CODEX_HOME")
-            .map(|h| PathBuf::from(h).join("sessions"))
-            .or_else(|| dirs::home_dir().map(|h| h.join(".codex").join("sessions")));
-        let cwd = std::env::current_dir()
-            .ok()
-            .map(|p| p.to_string_lossy().to_string());
-        match (codex_dir, cwd) {
-            (Some(sdir), Some(c)) => {
-                if let Some(sid) = codex::find_latest_rollout_session_for_cwd(&sdir, &c) {
-                    (Some(sid), Some("codex".to_string()))
-                } else {
-                    (None, None)
-                }
-            }
-            _ => (None, None),
-        }
+        (None, None)
     };
 
     let sid = explicit_session

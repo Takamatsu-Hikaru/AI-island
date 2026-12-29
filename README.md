@@ -47,7 +47,9 @@ cargo build --release --workspace
 
 > 接入灵动岛，这是 xxx 项目
 
-agent 会自己把**这个对话**登记到那个项目：新项目它会读 README 写一句简介、挑一个没人用的颜色，然后跑一遍自检。之后这个对话的状态就会一直出现在岛上。
+已知项目时，agent 用一次 `bind` 接入当前对话。新项目可以直接传根目录。结果会说明对话是否已出现在列表，或绑定已保存、待下次活动。岛未运行时也能保存绑定。
+
+在同一目录里有多个候选对话时，可用 `--harness codex --session <会话 ID>` 指定当前对话。重复接入保留原标题，传 `--title` 才会改名。
 
 想手动来也行：
 
@@ -71,11 +73,16 @@ island doctor --project billing              # 自检
 | herdr / Orca | ✓ | ✓ | ✓ | 回到窗口 |
 | 其他任何工具 | `island report` 或 `POST /v1/event` 自己推 |||
 
-Codex 派出去的审查线程不显示；一个 agent 用 `codex exec` 派的活，挂在派活的那个对话下面。
+## 少打扰
+
+- Codex 审查线程不单列。有父对话的 `codex exec` 任务归到父对话下。没有父对话的自动执行任务默认不单列。需要你处理时仍会出现，显式绑定的任务照常显示。
+- 已完成的对话满两小时后自动退出列表，等你处理的请求不受这个计时器影响。绑定会保留。
+- 默认没有静默目录。可在 `~/.agent-island/quiet-dirs.json` 写入 `{"billing":["generated"]}` 后重启。只在 `billing` 项目按工作路径中的完整目录名匹配，`generated-old` 不受影响。显式绑定、主动上报和等待请求保留。
+- 右键系统托盘图标选择「隐藏灵动岛」，也可运行 `island hide`。隐藏期间继续接收状态，提醒不弹出。通过同一菜单或 `island show` 恢复时显示当前状态，不补播旧提醒。重启应用后恢复显示。
 
 ## 快捷键
 
-- `Ctrl + Alt + Space`：展开 / 收起
+- `Ctrl + Alt + Space` 展开或收起，隐藏时先唤回胶囊
 - 展开时 `↑` `↓` 选项目，`Enter` 进详情，`Esc` 收起
 - 详情里 `↑` `↓` 换对话，`Enter` 前往
 - 右键项目卡片：改名、换颜色、移出；右键岛：昼夜切换
@@ -92,6 +99,8 @@ bash remote-report.sh train codex wait "loss 炸了，过来看看" gpu-box   # 
 ```
 
 ## 它是怎么工作的
+
+[性能测试与复现](PERFORMANCE.md) · 缓存项目的路径显示名，密集更新合并刷新，需要你处理的请求会立即推送。
 
 - Claude Code 的 hook、Codex 的 notify 主动推事件；再加上对各家会话文件的系统级文件监听（`ReadDirectoryChangesW`）。不轮询，空闲时几乎不占 CPU。
 - 后台服务只听 `127.0.0.1`，状态和 todo 都存在 `~/.agent-island/`。

@@ -1,5 +1,6 @@
 use crate::adapters::{antigravity, claude, codex, deepseek};
-use crate::model::AttentionEvent;
+use crate::feed::SnapshotFeed;
+use crate::model::{AgentMode, AttentionEvent};
 use crate::pid_watch::ProcessExitWatcher;
 use crate::store::IslandStore;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -8,7 +9,6 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use tokio::sync::broadcast;
 use tracing::{debug, warn};
 
 /// Event-driven filesystem watcher (Windows ReadDirectoryChangesW via `notify`).
@@ -28,7 +28,7 @@ struct TailState {
 impl SessionWatcher {
     pub fn start(
         store: Arc<Mutex<IslandStore>>,
-        tx: broadcast::Sender<crate::model::IslandSnapshot>,
+        tx: SnapshotFeed,
         pid_watcher: Arc<ProcessExitWatcher>,
         island_home: PathBuf,
         user_home: Option<PathBuf>,
@@ -95,7 +95,7 @@ fn handle_changed_path(
     inbox_dir: &Path,
     user_home: Option<&Path>,
     store: &Arc<Mutex<IslandStore>>,
-    tx: &broadcast::Sender<crate::model::IslandSnapshot>,
+    tx: &SnapshotFeed,
     pid_watcher: &Arc<ProcessExitWatcher>,
     tail: &Arc<Mutex<TailState>>,
 ) {
@@ -160,6 +160,12 @@ fn handle_changed_path(
             }
         };
         if let Some(meta) = meta {
+            if is_first_meta {
+                let mut guard = store.lock().unwrap();
+                if guard.note_codex_meta(meta.clone()) {
+                    tx.changed(false);
+                }
+            }
             if meta.is_guardian {
                 return; // Completely ignore guardian review subthreads!
             }
@@ -317,7 +323,7 @@ fn read_new_lines(path: &Path, tail: &Arc<Mutex<TailState>>) -> Vec<String> {
 
 fn emit_if_changed(
     store: &Arc<Mutex<IslandStore>>,
-    tx: &broadcast::Sender<crate::model::IslandSnapshot>,
+    tx: &SnapshotFeed,
     pid_watcher: &Arc<ProcessExitWatcher>,
     events: Vec<AttentionEvent>,
 ) {
@@ -334,23 +340,20 @@ fn emit_if_changed(
     }
     let mut guard = store.lock().unwrap();
     let mut any = false;
+    let mut urgent = false;
     for ev in events {
+        urgent |= ev.mode == AgentMode::Wait;
         if guard.apply_event(ev) {
             any = true;
         }
     }
-    let snap = if any {
-        Some(guard.snapshot(chrono::Utc::now(), true))
-    } else {
-        None
-    };
     drop(guard);
 
     for pid in pids {
         pid_watcher.watch_pid(pid);
     }
-    if let Some(snap) = snap {
-        let _ = tx.send(snap);
+    if any {
+        tx.changed(urgent);
     }
 }
 

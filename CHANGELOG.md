@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0 — 2026-12-30
+
+- Cache project display paths, share each snapshot between subscribers and coalesce routine progress. Waiting requests bypass the delay. See [measurements](PERFORMANCE.md).
+- Keep automatic Codex executors out of the main list, including when the session header arrives late. Surface pending requests and respect explicit bindings.
+- Add optional project-specific quiet directories and remove completed conversations after two hours, even while idle.
+- Report binding visibility and offline status, avoid guessing between sessions, and recognize Codex Desktop's forwarded notify hook.
+- Hide and restore the island from the tray, `island hide` / `island show` or the restore shortcut. State continues updating while hidden. A first empty layout gets one recovery check if the registry has projects.
+
 ## 0.2.1 — 2026-12-04
 
 First public release (Windows).

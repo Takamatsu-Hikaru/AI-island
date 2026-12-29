@@ -1,5 +1,6 @@
 pub mod adapters;
 pub mod doctor;
+pub mod feed;
 pub mod http_client;
 pub mod installer;
 pub mod model;
