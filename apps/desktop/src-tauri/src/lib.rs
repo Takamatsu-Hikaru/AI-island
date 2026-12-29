@@ -685,22 +685,20 @@ pub fn run() {
             ))?;
             let daemon = running.handle.clone();
 
-            // Push snapshot updates instantaneously to frontend (zero polling)
+            // Only the main WebView consumes state. A hidden window refreshes
+            // directly from the store on restore. Skip stale frames on overload.
             let mut rx = daemon.tx.subscribe();
             let app_handle = app.handle().clone();
-            let refresh = daemon.clone();
             tauri::async_runtime::spawn(async move {
                 loop {
-                    let mut snap = match rx.recv().await {
+                    let snap = match rx.recv().await {
                         Ok(snapshot) => snapshot,
-                        Err(RecvError::Lagged(_)) => {
-                            rx = refresh.tx.subscribe();
-                            refresh.snapshot()
-                        }
+                        Err(RecvError::Lagged(_)) => continue,
                         Err(RecvError::Closed) => break,
                     };
-                    if hidden(&app_handle) { snap.alert = None; }
-                    let _ = app_handle.emit("island:snapshot", snap);
+                    if !hidden(&app_handle) {
+                        let _ = app_handle.emit_to("main", "island:snapshot", snap.as_ref());
+                    }
                 }
             });
 

@@ -65,6 +65,7 @@ pub struct IslandStore {
     unbound_sessions: HashMap<String, AgentSession>,
     gone_sessions: HashMap<String, DateTime<Utc>>,
     exec_parents: HashMap<String, String>,
+    display_paths: HashMap<String, String>,
     // A project can opt in to quiet directory segments without changing the registry.
     quiet_dirs: HashMap<String, Vec<String>>,
     codex_meta: HashMap<String, crate::adapters::codex::CodexSessionMeta>,
@@ -94,6 +95,7 @@ impl IslandStore {
         state_file.gone.retain(|_, ts| *ts >= gone_cutoff);
 
         let mut store = Self {
+            display_paths: HashMap::new(),
             quiet_dirs: read_json_or_default(&home.join("quiet-dirs.json"))?,
             codex_meta: HashMap::new(),
             home,
@@ -147,18 +149,21 @@ impl IslandStore {
     }
 
     fn resolve_harness_color(&mut self, harness: &str) -> String {
+        Self::color_for(&mut self.harness_colors, &mut self.next_fallback_color, harness)
+    }
+
+    fn color_for(colors: &mut HashMap<String, String>, next: &mut usize, harness: &str) -> String {
+        if let Some(color) = colors.get(harness) {
+            return color.clone();
+        }
         let key = harness.to_ascii_lowercase();
-        if let Some(c) = known_harness_color(&key) {
-            self.harness_colors.insert(key, c.to_string());
-            return c.to_string();
-        }
-        if let Some(existing) = self.harness_colors.get(&key) {
-            return existing.clone();
-        }
-        let color = FALLBACK_HARNESS_COLORS[self.next_fallback_color % FALLBACK_HARNESS_COLORS.len()].to_string();
-        self.next_fallback_color += 1;
-        self.harness_colors.insert(key, color.clone());
-        color
+        colors.entry(key.clone()).or_insert_with(|| {
+            known_harness_color(&key).unwrap_or_else(|| {
+                let color = FALLBACK_HARNESS_COLORS[*next % FALLBACK_HARNESS_COLORS.len()];
+                *next += 1;
+                color
+            }).to_owned()
+        }).clone()
     }
 
     fn pick_unused_project_color(&self) -> String {
@@ -270,6 +275,7 @@ impl IslandStore {
             !hit
         });
         if self.projects.len() != before {
+            self.display_paths.retain(|id, _| !removed_ids.contains(id));
             self.sessions.retain(|_, s| !removed_ids.contains(&s.project_id));
             let bindings_before = self.bindings.len();
             self.bindings.retain(|b| !removed_ids.contains(&b.project_id));
@@ -1535,6 +1541,7 @@ impl IslandStore {
 
     /// Completed todos from previous calendar days are automatically cleared the next day.
     pub fn prune_old_done_todos(&mut self, now: DateTime<Utc>) -> bool {
+        if self.todos.is_empty() { return false; }
         let today = now.with_timezone(&Local).date_naive();
         let before = self.todos.len();
         self.todos.retain(|t| {
@@ -1624,15 +1631,19 @@ impl IslandStore {
         self.schedule_expiry();
         self.prune_old_done_todos(now);
 
-        let projects_clone = self.projects.clone();
-        let mut project_views: Vec<ProjectView> = Vec::with_capacity(projects_clone.len());
-        for p in &projects_clone {
-            let mut sess: Vec<AgentSession> = self
-                .sessions
-                .values()
-                .filter(|s| s.project_id == p.id && !s.gone)
-                .cloned()
-                .collect();
+        // Group references once. Materialize only the public view, never a second
+        // copy of the session, its working directory or its private metadata.
+        let mut grouped: HashMap<&str, Vec<&AgentSession>> = HashMap::new();
+        for session in self.sessions.values().filter(|s| !s.gone) {
+            grouped.entry(&session.project_id).or_default().push(session);
+        }
+        let mut drift = HashMap::new();
+        let mut color_for = |name: &str| {
+            Self::color_for(&mut self.harness_colors, &mut self.next_fallback_color, name)
+        };
+        let mut project_views = Vec::with_capacity(self.projects.len());
+        for p in &self.projects {
+            let mut sess = grouped.remove(p.id.as_str()).unwrap_or_default();
             sess.sort_by(|a, b| {
                 session_priority(visible_mode(a))
                     .cmp(&session_priority(visible_mode(b)))
@@ -1651,13 +1662,13 @@ impl IslandStore {
 
             let mut agent_views = Vec::with_capacity(sess.len());
             for s in sess {
-                let color = self.resolve_harness_color(&s.harness);
+                let color = color_for(&s.harness);
                 // On-demand Uncertain evaluation (zero polling timers!)
                 let (eff_mode, eff_short, eff_label) = if let Some(child) = s.subs.iter()
                     .find(|child| s.mode != AgentMode::Wait && child.mode == AgentMode::Wait)
                 {
                     (AgentMode::Wait, "子任务等你".into(), child.label.clone())
-                } else if s.mode != AgentMode::Wait && is_harness_drifted(&s.harness) {
+                } else if s.mode != AgentMode::Wait && *drift.entry(s.harness.as_str()).or_insert_with(|| is_harness_drifted(&s.harness)) {
                     (
                         AgentMode::Uncertain,
                         "不确定".to_string(),
@@ -1675,19 +1686,19 @@ impl IslandStore {
                     (s.mode, s.short.clone(), s.label.clone())
                 };
                 let mut subs = Vec::with_capacity(s.subs.len());
-                for sub in s.subs {
-                    let sc = self.resolve_harness_color(&sub.harness);
+                for sub in &s.subs {
+                    let sc = color_for(&sub.harness);
                     subs.push(SubAgentView {
-                        id: sub.id,
-                        harness: sub.harness,
+                        id: sub.id.clone(),
+                        harness: sub.harness.clone(),
                         color: sc,
                         mode: sub.mode,
-                        label: sub.label,
+                        label: sub.label.clone(),
                     });
                 }
                 let traj = s
                     .traj
-                    .into_iter()
+                    .iter()
                     .enumerate()
                     .map(|(idx, e)| TrajView {
                         t: if idx == 0 && (now - e.at).num_seconds() < 90 {
@@ -1695,25 +1706,25 @@ impl IslandStore {
                         } else {
                             format_short_ago(now, e.at)
                         },
-                        text: e.text,
+                        text: e.text.clone(),
                     })
                     .collect();
                 agent_views.push(AgentView {
                     key: format!("{}:{}", p.id, s.id),
-                    id: s.id,
-                    harness: s.harness,
+                    id: s.id.clone(),
+                    harness: s.harness.clone(),
                     color,
                     mode: eff_mode,
                     short: eff_short,
                     label: eff_label,
-                    title: s.title,
-                    last_message: s.last_message,
+                    title: s.title.clone(),
+                    last_message: s.last_message.clone(),
                     leaving: s.leaving,
                     traj,
                     subs,
-                    terminal: s.terminal,
-                    source: s.source,
-                    remote_host: s.remote_host,
+                    terminal: s.terminal.clone(),
+                    source: s.source.clone(),
+                    remote_host: s.remote_host.clone(),
                 });
             }
 
@@ -1730,7 +1741,8 @@ impl IslandStore {
                 desc: p.desc.clone(),
                 color: p.color.clone(),
                 path: p.path.clone(),
-                display_path: display_path(&p.path),
+                display_path: self.display_paths.entry(p.id.clone())
+                    .or_insert_with(|| display_path(&p.path)).clone(),
                 score,
                 note,
                 elapsed,
@@ -2276,11 +2288,11 @@ fn visible_mode(s: &AgentSession) -> AgentMode {
     if has_wait(s) { AgentMode::Wait } else { s.mode }
 }
 
-fn project_score(sess: &[AgentSession]) -> u8 {
+fn project_score(sess: &[&AgentSession]) -> u8 {
     if sess.is_empty() {
         return 3;
     }
-    if sess.iter().any(has_wait) {
+    if sess.iter().any(|s| has_wait(s)) {
         return 0;
     }
     if sess.iter().any(|s| s.mode != AgentMode::Sleep) {

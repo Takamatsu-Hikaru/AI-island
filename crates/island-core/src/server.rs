@@ -1,4 +1,5 @@
 use crate::adapters::herdr_orca;
+use crate::feed::SnapshotFeed;
 use crate::http_client::{ensure_daemon_token, write_daemon_pid, write_daemon_port, TOKEN_HEADER_NAME};
 use crate::model::*;
 use crate::pid_watch::ProcessExitWatcher;
@@ -41,7 +42,7 @@ pub enum WindowAction {
 #[derive(Clone)]
 pub struct DaemonHandle {
     pub store: Arc<Mutex<IslandStore>>,
-    pub tx: broadcast::Sender<IslandSnapshot>,
+    pub tx: SnapshotFeed,
     pub show_tx: broadcast::Sender<WindowAction>,
     pub pid_watcher: Arc<ProcessExitWatcher>,
     pub last_probe: Arc<Mutex<Option<DoctorProbeRecord>>>,
@@ -58,8 +59,7 @@ impl DaemonHandle {
     }
 
     pub fn broadcast_now(&self) {
-        let snap = self.snapshot();
-        let _ = self.tx.send(snap);
+        self.tx.publish();
     }
 }
 
@@ -98,7 +98,7 @@ pub async fn start_daemon(
 
     let store_inner = IslandStore::load(home.clone(), actual_port)?;
     let store = Arc::new(Mutex::new(store_inner));
-    let (tx, _rx) = broadcast::channel::<IslandSnapshot>(64);
+    let tx = SnapshotFeed::new(store.clone());
     let (show_tx, _show_rx) = broadcast::channel::<WindowAction>(16);
     let last_probe = Arc::new(Mutex::new(None));
 
@@ -385,6 +385,7 @@ async fn ingest_event_handler(
     } else {
         None
     };
+    let urgent = ev.mode == AgentMode::Wait;
     let accepted = {
         let mut guard = h.store.lock().unwrap();
         guard.apply_event(ev)
@@ -393,7 +394,7 @@ async fn ingest_event_handler(
         h.pid_watcher.watch_pid(pid);
     }
     if accepted {
-        h.broadcast_now();
+        h.tx.changed(urgent);
     }
     (StatusCode::OK, Json(json!({ "ok": true, "accepted": accepted })))
 }
@@ -440,6 +441,7 @@ async fn ingest_herdr_handler(
     if events.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "invalid herdr payload" })));
     }
+    let urgent = events.iter().any(|ev| ev.mode == AgentMode::Wait);
     let accepted = {
         let mut guard = h.store.lock().unwrap();
         let mut any = false;
@@ -449,7 +451,7 @@ async fn ingest_herdr_handler(
         any
     };
     if accepted {
-        h.broadcast_now();
+        h.tx.changed(urgent);
     }
     (StatusCode::OK, Json(json!({ "ok": true, "accepted": accepted })))
 }
@@ -462,6 +464,7 @@ async fn ingest_orca_handler(
     if events.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "invalid orca payload" })));
     }
+    let urgent = events.iter().any(|ev| ev.mode == AgentMode::Wait);
     let accepted = {
         let mut guard = h.store.lock().unwrap();
         let mut any = false;
@@ -471,7 +474,7 @@ async fn ingest_orca_handler(
         any
     };
     if accepted {
-        h.broadcast_now();
+        h.tx.changed(urgent);
     }
     (StatusCode::OK, Json(json!({ "ok": true, "accepted": accepted })))
 }
@@ -530,9 +533,8 @@ async fn bind_session_handler(
             }
         }
     }
-    let snap = h.snapshot();
+    let snap = h.tx.publish();
     let visible = snap.projects.iter().flat_map(|p| &p.agents).any(|a| a.key == target_key);
-    let _ = h.tx.send(snap);
     Ok(Json(json!({
         "ok": true,
         "visible": visible,
