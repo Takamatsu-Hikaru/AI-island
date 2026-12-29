@@ -100,6 +100,8 @@ bash remote-report.sh train codex wait "loss 炸了，过来看看" gpu-box   # 
 
 ## 它是怎么工作的
 
+[性能测试与复现](PERFORMANCE.md) · 缓存项目的路径显示名，密集更新合并刷新，需要你处理的请求会立即推送。
+
 - Claude Code 的 hook、Codex 的 notify 主动推事件；再加上对各家会话文件的系统级文件监听（`ReadDirectoryChangesW`）。不轮询，空闲时几乎不占 CPU。
 - 后台服务只听 `127.0.0.1`，状态和 todo 都存在 `~/.agent-island/`。
 - 关掉灵动岛，所有 agent 照常干活；`island uninstall` 把 hook 和配置原样还原。

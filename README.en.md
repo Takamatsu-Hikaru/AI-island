@@ -100,6 +100,8 @@ bash remote-report.sh train codex wait "loss exploded, come look" gpu-box   # tr
 
 ## How it works
 
+[Performance measurements and reproduction steps](PERFORMANCE.md) · Ordinary progress updates share a refresh during bursts. Requests for input bypass the delay.
+
 - Claude Code hooks and Codex notify push events; OS file watching (`ReadDirectoryChangesW`) on each tool's session files fills in the rest. No polling; idle CPU is essentially zero.
 - The local service listens on `127.0.0.1` only; state and todos live in `~/.agent-island/`.
 - Quit the island and every agent keeps working; `island uninstall` restores your hooks and config.
