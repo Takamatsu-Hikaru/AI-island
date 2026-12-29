@@ -25,6 +25,27 @@ struct AppState {
     _running: Mutex<Option<RunningDaemon>>,
 }
 
+// The first compact layout can be reported before the WebView is listening.
+// Check only once, and stop as soon as a populated view has been observed.
+#[derive(Default)]
+struct StartupView {
+    checked: AtomicBool,
+    populated: AtomicBool,
+}
+
+impl StartupView {
+    fn observe(&self, count: usize) -> bool {
+        if count > 0 {
+            self.populated.store(true, Ordering::Release);
+        }
+        !self.checked.swap(true, Ordering::AcqRel) && count == 0
+    }
+
+    fn needs_refresh(&self) -> bool {
+        !self.populated.load(Ordering::Acquire)
+    }
+}
+
 struct Visibility {
     hidden: AtomicBool,
     item: MenuItem<tauri::Wry>,
@@ -304,6 +325,20 @@ fn set_window_bounds(app: AppHandle, width: f64, height: f64, focusable: bool, f
 fn report_frontend_diag(app: AppHandle, diag: FrontendDiag) {
     if let Some(win) = app.get_webview_window("main") {
         write_window_diag(&win, "frontend", Some(&diag));
+    }
+    if app.state::<StartupView>().observe(diag.project_count) {
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            if hidden(&app) || !app.state::<StartupView>().needs_refresh() {
+                return;
+            }
+            if let Some(state) = app.try_state::<AppState>() {
+                if !state.daemon.store.lock().unwrap().projects().is_empty() {
+                    tracing::info!("Refreshing empty initial view from populated registry");
+                    state.daemon.broadcast_now();
+                }
+            }
+        });
     }
 }
 
@@ -655,6 +690,7 @@ pub fn run() {
     };
 
     tauri::Builder::default()
+        .manage(StartupView::default())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _shortcut, event| {
@@ -821,5 +857,27 @@ mod tests {
             compute_top_center_phys(1920, 100, 3840, 1.5, 400.0, 78.0),
             (1920 + (3840 - 600) / 2, 100, 600, 117)
         );
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::StartupView;
+
+    #[test]
+    fn first_empty_view_requests_one_check_and_real_data_cancels_it() {
+        let view = StartupView::default();
+        assert!(view.observe(0));
+        assert!(!view.observe(0));
+        assert!(view.needs_refresh());
+        assert!(!view.observe(1));
+        assert!(!view.needs_refresh());
+        assert!(!view.observe(0));
+        assert!(!view.needs_refresh());
+
+        let ready = StartupView::default();
+        assert!(!ready.observe(1));
+        assert!(!ready.observe(0));
+        assert!(!ready.needs_refresh());
     }
 }
